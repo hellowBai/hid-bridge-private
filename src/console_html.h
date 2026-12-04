@@ -11,7 +11,7 @@ static const char CONSOLE_HTML[] PROGMEM = R"HTML(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HID 桥控制台</title>
+<title>WM-100</title>
 <style>
   :root{
     --bg:#0b0d10; --panel:#141821; --panel2:#1a2029; --line:#252d3a;
@@ -94,7 +94,7 @@ static const char CONSOLE_HTML[] PROGMEM = R"HTML(
 </head>
 <body>
 <header>
-  <h1>HID 桥 · 控制台 <span id="fwhint"></span></h1>
+  <h1>WM-100 <span id="fwhint"></span></h1>
   <div class="pill"><span class="dot" id="dot"></span><span id="link">连接中…</span></div>
   <div class="pill">IP <span id="ip">—</span></div>
   <div class="pill">RSSI <span id="rssi">—</span></div>
@@ -115,7 +115,7 @@ static const char CONSOLE_HTML[] PROGMEM = R"HTML(
 
   <section class="card">
     <h2>蓝牙可见性</h2>
-    <div class="kv"><span>设备名</span><b>HID-Bridge-Test</b></div>
+    <div class="kv"><span>设备名</span><b>Wireless Mouse</b></div>
     <div class="kv"><span>地址</span><b id="baddr">—</b></div>
     <div class="kv"><span>广播</span><b id="badv">—</b></div>
     <div class="kv"><span>主机连接</span><b id="bconn">—</b></div>

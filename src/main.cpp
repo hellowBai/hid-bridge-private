@@ -1,12 +1,12 @@
 /*
- * boardtest — ESP32-S3-WROOM-1-N16R8 board bring-up test firmware.
+ * WM-100 wireless mouse bridge firmware (ESP32-S3-WROOM-1-N16R8).
  *
  * Purpose: answer "is this board healthy?" with machine-readable PASS/FAIL,
  * not by eyeballing a blinking LED.
  *
  * Output protocol (every line also tee'd to UART0 / port ①):
  *
- *   ###TEST_BEGIN fw=boardtest-v1 up=<ms>
+ *   ###TEST_BEGIN fw=wm100-v2.1 up=<ms>
  *   [RESET] <code> <name>
  *   [T1_CHIP] PASS key=value ...
  *   [T2_FLASH] ...
@@ -51,7 +51,15 @@ extern "C" void ble_gatts_show_local(void);
 #include <vector>
 #include <string>
 
-#define FW_TAG            "boardtest-v2-batch"
+// Public identity. Everything a host can read (GAP device name, Device
+// Information Service, advertisement, /state, /ble) is derived from these
+// macros so the board presents itself as an ordinary wireless mouse instead
+// of a development board. Keep the two console pages in sync when changing.
+#define BLE_DEVICE_NAME   "Wireless Mouse"
+#define BLE_MANUFACTURER  "Wireless Devices"
+#define BLE_MODEL_NUMBER  "WM-100"
+#define BLE_SERIAL_NUMBER "WM100-0001"
+#define FW_TAG            "wm100-v2.1"
 #define REPORT_PERIOD_MS  3000
 #define HID_DEMO_STEP_MS  450
 #define MAX_RESULTS       12
@@ -306,7 +314,7 @@ static void loadAddrSalt() {
 
 static KeyboardDevice  *g_kb  = nullptr;
 static MouseDevice     *g_ms  = nullptr;
-static BleCompositeHID  g_hid("HID-Bridge-Test", "HID-Bridge-Test", 100);
+static BleCompositeHID  g_hid(BLE_DEVICE_NAME, BLE_MANUFACTURER, 100);
 
 static void testBle() {
   KeyboardConfiguration kbCfg;
@@ -319,16 +327,28 @@ static void testBle() {
 
   g_hid.addDevice(g_kb);
   g_hid.addDevice(g_ms);
-  // The library defaults to GENERIC_HID (0x03C0), which no host classifies as an
-  // input device. macOS then lists it under Nearby Devices with a generic
-  // Bluetooth glyph and *no* Connect button, because there is no profile to
-  // attach. HID_KEYBOARD (0x03C1) is what T-vK/ESP32-BLE-Keyboard uses and is
-  // known to pair from macOS System Settings.
+  // HID_MOUSE (0x03C2) is the standard appearance for a pointing device.
+  // GENERIC_HID (0x03C0, the library default) leaves the board unclassified
+  // with no Connect button in macOS; HID_KEYBOARD (0x03C1) used to be the
+  // safe choice here, but made hosts classify this board as a keyboard. The
+  // composite report map still carries both collections, so changing the
+  // advertised appearance does not remove any HID function.
   BLEHostConfiguration hidCfg;
-  hidCfg.setHidType(HID_KEYBOARD);
+  hidCfg.setHidType(HID_MOUSE);
+  // Device Information Service: replace the library's Espressif VID (0xE502)
+  // and placeholder strings ("1.0.0", "0123456789") with a neutral identity.
+  // 0x02 = USB-IF assigned VID; 0x1209 is the pid.codes shared open VID.
+  hidCfg.setVidSource(0x02);
+  hidCfg.setVid(0x1209);
+  hidCfg.setPid(0x1001);
+  hidCfg.setModelNumber(BLE_MODEL_NUMBER);
+  hidCfg.setSerialNumber(BLE_SERIAL_NUMBER);
+  hidCfg.setSoftwareRevision("2.1.0");
+  hidCfg.setFirmwareRevision("2.1.0");
+  hidCfg.setHardwareRevision("1.0.0");
   g_hid.begin(hidCfg);
 
-  record(true, "T7_BLE", "name=HID-Bridge-Test devices=2 init=ok");
+  record(true, "T7_BLE", "name=" BLE_DEVICE_NAME " devices=2 init=ok");
 }
 
 // ------------------------------------------------------- T8 GATT db ---------
@@ -442,13 +462,13 @@ static void testAdvPayload() {
   }
 
   const uint8_t flags         = 0x06;                 // General Disc | BR/EDR not supported
-  // 0x03C1 HID_KEYBOARD, little-endian on the air. macOS only offers a Connect
+  // 0x03C2 HID_MOUSE, little-endian on the air. macOS only offers a Connect
   // button for devices it can classify; 0x03C0 (GENERIC_HID, this library's
   // default) leaves it as an unclassified BLE peripheral with no profile to
   // attach, which is exactly "visible in Nearby Devices, no button".
-  const uint8_t appearance[2] = {0xC1, 0x03};
+  const uint8_t appearance[2] = {0xC2, 0x03};
   const uint8_t hidSvc[2]     = {0x12, 0x18};         // 0x1812 HID
-  const char   *name          = "HID-Bridge-Test";
+  const char   *name          = BLE_DEVICE_NAME;
 
   bool hasFlags = advContains(pl, 0x01, &flags, 1);
   bool hasApp   = advContains(pl, 0x19, appearance, 2);
@@ -463,7 +483,7 @@ static void testAdvPayload() {
 
 // ------------------------------------------------------- T10 identity -------
 // macOS keys devices by BLE address. A random address that changes on every
-// boot turns one board into a new "HID-Bridge-Test" row per power cycle, and
+// boot turns one board into a new device row per power cycle, and
 // every stale row shows no Connect button. The address must be derived from the
 // efuse MAC (deterministic) and be a legal random-static address (top two bits
 // of the MSB = 11).
@@ -1090,7 +1110,7 @@ static void httpRoutes() {
     NimBLEServer      *s = NimBLEDevice::getServer();
     char b[360];
     snprintf(b, sizeof(b),
-             "{\"name\":\"HID-Bridge-Test\",\"addr\":\"%s\",\"adv\":%d,"
+             "{\"name\":\"" BLE_DEVICE_NAME "\",\"addr\":\"%s\",\"adv\":%d,"
              "\"wanted\":%d,\"connected\":%s,\"conns\":%d,"
              "\"enc_events\":%d,\"salt\":%u,\"hidden\":%s}",
              NimBLEDevice::getAddress().toString().c_str(),

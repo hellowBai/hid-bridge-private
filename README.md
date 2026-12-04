@@ -1,6 +1,19 @@
-# HID 桥固件（云编译）
+# WM-100 无线鼠标固件（云编译）
 
-ESP32-S3-WROOM-1-N16R8（16MB Flash + 8MB PSRAM）的 HID 桥固件：BLE HID（键盘 + 鼠标，设备名 `HID-Bridge-Test`）+ WiFi STA + 板载 Web 控制台。连上板子所在 WiFi 后，浏览器打开 `http://<板子IP>/` 即可用网页控制键鼠，无需本地代理。
+ESP32-S3-WROOM-1-N16R8（16MB Flash + 8MB PSRAM）固件：BLE HID（键盘 + 鼠标，对外身份 `Wireless Mouse` / `WM-100`）+ WiFi STA + 板载 Web 页面。
+
+## 对外身份（伪装为普通鼠标）
+
+| 项 | 值 |
+|---|---|
+| BLE 设备名 / 广播名 | `Wireless Mouse` |
+| 厂商（Device Information） | `Wireless Devices` |
+| 型号 / 序列号 | `WM-100` / `WM100-0001` |
+| VID / PID | `0x1209` / `0x1001` |
+| Appearance | `0x03C2` HID_MOUSE |
+| `/state` 的 `fw` | `wm100-v2.1` |
+
+统一定义在 `src/main.cpp` 顶部宏；两个控制台页面（`src/console_html.h` 与上位机 `webui.py`）的标题和设备名需同步。改名后主机侧旧配对按 BLE 地址缓存，建议删除旧条目重新配对。BLE MAC 仍由 efuse 派生（Espressif OUI），需要更深伪装须改随机静态地址。连上板子所在 WiFi 后，浏览器打开 `http://<板子IP>/` 即可用网页控制键鼠，无需本地代理。
 
 ## 目录结构
 
@@ -39,7 +52,7 @@ curl -X POST http://<板子IP>/batch \
 - `d`：分号分隔的 `dx,dy` 位移对，最多 256 组；闭合曲线一圈净位移为 0
 - `ms`：报告间延时（0–250 ms，默认 0 = 全速）
 - 需要 BLE 主机已连接，否则返回 409；处理期间板子的单连接被占用，控制台轮询应暂停
-- 固件版本 `FW_TAG=boardtest-v2-batch`，可用 `GET /state` 的 `fw` 字段确认是否已烧录新版
+- 固件版本 `FW_TAG=wm100-v2.1`，可用 `GET /state` 的 `fw` 字段确认是否已烧录新版
 
 配套上位机 `中间产物/draw_heart.py --batch` 会走这个接口；旧固件返回 404 时自动回退为逐步 `/move`。
 
@@ -55,6 +68,6 @@ ESP32-S3 偏移：`0x0` bootloader、`0x8000` partitions、`0x10000` firmware；
 > ```bash
 > esptool --chip esp32s3 --port <CH343P串口> --baud 921600 write_flash 0x10000 boardtest-firmware.bin
 > ```
-> 这样 NVS 里已有的 Wi-Fi 配置会保留。全新板子请先用串口 `p <ssid> <password>` 配置，或在 Run workflow 时填 `wifi_ssid` / `wifi_pwd`。烧完用 `GET /state` 的 `fw` 字段确认是 `boardtest-v2-batch`。
+> 这样 NVS 里已有的 Wi-Fi 配置会保留。全新板子请先用串口 `p <ssid> <password>` 配置，或在 Run workflow 时填 `wifi_ssid` / `wifi_pwd`。烧完用 `GET /state` 的 `fw` 字段确认是 `wm100-v2.1`。
 
 BLE 库补丁：BleKeyboard.cpp 的认证模式从 `ESP_LE_AUTH_REQ_SC_MITM_BOND` 改为 `ESP_LE_AUTH_BOND`，避开 ESP32-S3 重启循环（issue #152）。

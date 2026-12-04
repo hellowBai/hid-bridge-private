@@ -71,7 +71,7 @@ void setup() {
 
   // --- step 1: the constructor that runs before setup() in boardtest -------
   line("[STEP 1] constructing BleCompositeHID ...");
-  BleCompositeHID *hid = new BleCompositeHID("HID-Bridge-Test", "HID-Bridge-Test", 100);
+  BleCompositeHID *hid = new BleCompositeHID("Wireless Mouse", "Wireless Devices", 100);
   line("[STEP 1] ctor OK");
 
   // --- step 2: BLE bring-up ------------------------------------------------
