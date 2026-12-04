@@ -6,7 +6,7 @@
  *
  * Output protocol (every line also tee'd to UART0 / port ①):
  *
- *   ###TEST_BEGIN fw=wm100-v2.1 up=<ms>
+ *   ###TEST_BEGIN fw=wm100-v2.2 up=<ms>
  *   [RESET] <code> <name>
  *   [T1_CHIP] PASS key=value ...
  *   [T2_FLASH] ...
@@ -59,7 +59,7 @@ extern "C" void ble_gatts_show_local(void);
 #define BLE_MANUFACTURER  "Wireless Devices"
 #define BLE_MODEL_NUMBER  "WM-100"
 #define BLE_SERIAL_NUMBER "WM100-0001"
-#define FW_TAG            "wm100-v2.1"
+#define FW_TAG            "wm100-v2.2"
 #define REPORT_PERIOD_MS  3000
 #define HID_DEMO_STEP_MS  450
 #define MAX_RESULTS       12
@@ -303,13 +303,38 @@ static void testPartitions() {
 // forced re-discovery) without touching the hardware.
 uint8_t hidBridgeAddrSalt = 0;
 
-static void loadAddrSalt() {
+// Full 6-byte random static address. Strong definition overrides the library's
+// weak one; loadBleIdentity() fills it from NVS (or generates + stores it).
+uint8_t hidBridgeStaticAddr[6] = {0};
+
+// BLE Random Static Address: generate a full 6-byte address once, persist it
+// in NVS, and reuse it on every boot. An efuse-derived address keeps the
+// Espressif OUI (cc:68:c7); a true random one removes that fingerprint while
+// staying stable so macOS does not treat each reboot as a new device.
+static void loadBleIdentity() {
   Preferences p;
-  if (p.begin("hidbr", true)) {
+  if (p.begin("hidbr", false)) {
+    size_t n = p.getBytes("rndaddr", hidBridgeStaticAddr, 6);
+    if (n != 6) {
+      for (int i = 0; i < 6; i++)
+        hidBridgeStaticAddr[i] = (uint8_t)(esp_random() & 0xFF);
+      // Static address: two MSBs must be 11.
+      hidBridgeStaticAddr[0] = (hidBridgeStaticAddr[0] & 0x3F) | 0xC0;
+      // Never hand out the all-ones broadcast address.
+      bool allFF = true;
+      for (int i = 0; i < 6; i++)
+        if (hidBridgeStaticAddr[i] != 0xFF) { allFF = false; break; }
+      if (allFF) hidBridgeStaticAddr[5] = 0xFE;
+      p.putBytes("rndaddr", hidBridgeStaticAddr, 6);
+    }
     hidBridgeAddrSalt = p.getUChar("salt", 0);
     p.end();
   }
-  emitf("[ID] addr_salt=%u\r\n", (unsigned)hidBridgeAddrSalt);
+  char a[24];
+  snprintf(a, sizeof(a), "%02x:%02x:%02x:%02x:%02x:%02x",
+           hidBridgeStaticAddr[0], hidBridgeStaticAddr[1], hidBridgeStaticAddr[2],
+           hidBridgeStaticAddr[3], hidBridgeStaticAddr[4], hidBridgeStaticAddr[5]);
+  emitf("[ID] ble_addr=%s salt=%u\r\n", a, (unsigned)hidBridgeAddrSalt);
 }
 
 static KeyboardDevice  *g_kb  = nullptr;
@@ -490,8 +515,15 @@ static void testAdvPayload() {
 
 static void testAddr() {
   uint8_t mac[6] = {0};
-  esp_read_mac(mac, ESP_MAC_BT);
-  mac[0] ^= hidBridgeAddrSalt;
+  bool haveCustom = false;
+  for (int i = 0; i < 6; i++)
+    if (hidBridgeStaticAddr[i] != 0) { haveCustom = true; break; }
+  if (haveCustom) {
+    for (int i = 0; i < 6; i++) mac[i] = hidBridgeStaticAddr[i];
+  } else {
+    esp_read_mac(mac, ESP_MAC_BT);
+    mac[0] ^= hidBridgeAddrSalt;
+  }
   mac[0] |= 0xC0;
 
   char want[24];
@@ -1368,7 +1400,7 @@ void setup() {
   STEP(testPsram);
   STEP(testHeap);
   STEP(testPartitions);
-  loadAddrSalt();   // must run before begin(): the library reads it in its task
+  loadBleIdentity(); // must run before begin(): the library reads it in its task
   loadWifiCreds();  // NVS-stored ssid/password, if `p` was ever used
   STEP(testBle);
   STEP(diagAdv);
@@ -1429,30 +1461,34 @@ void loop() {
     } else if (c == 'i') {
       emitReport();
     } else if (c == 'n') {
-      // New identity: hosts cache the GATT table per address, so after a
-      // firmware change that adds services the only reliable way to make an
-      // already-paired host re-discover is a new address.
+      // New identity: generate another random static address so an
+      // already-paired host is forced to re-discover the device.
       Preferences p;
-      uint8_t next = 1;
+      uint8_t next[6];
+      for (int i = 0; i < 6; i++) next[i] = (uint8_t)(esp_random() & 0xFF);
+      next[0] = (next[0] & 0x3F) | 0xC0;
+      bool allFF = true;
+      for (int i = 0; i < 6; i++) if (next[i] != 0xFF) { allFF = false; break; }
+      if (allFF) next[5] = 0xFE;
       if (p.begin("hidbr", false)) {
-        next = (uint8_t)(p.getUChar("salt", 0) + 1);
-        if (next == 0) next = 1;
-        p.putUChar("salt", next);
+        p.putBytes("rndaddr", next, 6);
         p.end();
       }
-      emitf("[CMD] new identity salt=%u, rebooting\r\n", (unsigned)next);
+      emitf("[CMD] new random address %02x:%02x:%02x:%02x:%02x:%02x, rebooting\r\n",
+            next[0], next[1], next[2], next[3], next[4], next[5]);
       delay(150);
       esp_restart();
     } else if (c == 's') {
-      // Back to the factory address (salt 0). A host keeps its bond keyed on
-      // the address, so once macOS has paired us as a Keyboard the way to test
-      // it again is to become that same keyboard, not a new device.
+      // Back to the factory (efuse-derived) address by dropping the persisted
+      // random address. macOS keys its bond on the address, so this is how an
+      // old pairing row can be reclaimed.
       Preferences p;
       if (p.begin("hidbr", false)) {
+        p.remove("rndaddr");
         p.putUChar("salt", 0);
         p.end();
       }
-      emit("[CMD] salt=0 (factory address), rebooting\r\n");
+      emit("[CMD] factory address restored, rebooting\r\n");
       delay(150);
       esp_restart();
     } else if (c == 't') {

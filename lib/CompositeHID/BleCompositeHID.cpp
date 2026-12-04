@@ -16,6 +16,11 @@
 // also means the library still links in builds that do not care about it.
 __attribute__((weak)) uint8_t hidBridgeAddrSalt = 0;
 
+// Full 6-byte random-static BLE address in display order, supplied by the
+// application and persisted in NVS. All-zero means "not set": the library
+// then falls back to the efuse-derived address + salt for compatibility.
+__attribute__((weak)) uint8_t hidBridgeStaticAddr[6] = {0};
+
 #include <sstream>
 #include <iostream>
 #include <iomanip>
@@ -213,12 +218,22 @@ void BleCompositeHID::taskServer(void *pvParameter)
     // addresses require.
     {
         uint8_t mac[6] = {0};
-        esp_read_mac(mac, ESP_MAC_BT);
-        // Identity salt, supplied by the application. Hosts cache the GATT
-        // database per device address, so a firmware fix that adds services is
-        // invisible to a host that already cached the old (empty) table. Bumping
-        // the salt gives the board a fresh identity without touching hardware.
-        mac[0] ^= hidBridgeAddrSalt;
+        bool haveCustom = false;
+        for (int i = 0; i < 6; i++) {
+            if (hidBridgeStaticAddr[i] != 0) { haveCustom = true; break; }
+        }
+        if (haveCustom) {
+            // True random-static address, generated once and kept in NVS. No
+            // efuse bytes are used, so the Espressif OUI is gone.
+            for (int i = 0; i < 6; i++) mac[i] = hidBridgeStaticAddr[i];
+        } else {
+            esp_read_mac(mac, ESP_MAC_BT);
+            // Identity salt, supplied by the application. Hosts cache the GATT
+            // database per device address, so a firmware fix that adds services
+            // is invisible to a host that already cached the old (empty) table.
+            mac[0] ^= hidBridgeAddrSalt;
+        }
+        // Random-static addresses require the two most significant bits = 11.
         mac[0] |= 0xC0;
         NimBLEDevice::setOwnAddr(NimBLEAddress(mac, BLE_ADDR_RANDOM));
         NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM);  // must run AFTER setOwnAddr
