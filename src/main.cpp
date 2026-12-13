@@ -43,6 +43,7 @@
 #include <NimBLEAdvertising.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Update.h>          // [v2.3] OTA: write uploaded firmware to the OTA app partition
 #include "console_html.h"   // full-control console, served same-origin at /
 
 // NimBLE's ATT-database dump lives in the C stack; declaring it here keeps the
@@ -59,9 +60,13 @@ extern "C" void ble_gatts_show_local(void);
 #define BLE_MANUFACTURER  "Wireless Devices"
 #define BLE_MODEL_NUMBER  "WM-100"
 #define BLE_SERIAL_NUMBER "WM100-0001"
-#define FW_TAG            "wm100-v2.2"
+#define FW_TAG            "wm100-v2.3"
 #define REPORT_PERIOD_MS  3000
 #define HID_DEMO_STEP_MS  450
+// [FIX v2.3] The power-on demo drives real mouse motion (square incl. +40 X)
+// on every BLE connect. That auto-moves the cursor with no host click, which
+// looks like a random "cursor flew to the right edge" bug. Off by default.
+#define HID_DEMO_AUTO_ENABLE 0
 #define MAX_RESULTS       12
 
 // ---------------------------------------------------------------- output -----
@@ -1224,6 +1229,61 @@ static void httpRoutes() {
     esp_restart();
   });
 
+  // --- [v2.3] OTA firmware update over HTTP --------------------------------
+  // The partition table already has otadata + app0/app1, so an OTA write goes
+  // to the inactive app slot and a successful boot flips the pointer. Open
+  // http://<board>/update in a browser, pick firmware.bin, upload. No USB
+  // serial needed after this firmware is installed once.
+  g_http.on("/update", HTTP_GET, []() {
+    static const char PAGE[] =
+      "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
+      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>OTA 固件升级</title>"
+      "<style>body{font:15px/1.6 system-ui;background:#0b0d10;color:#e8edf5;"
+      "max-width:640px;margin:40px auto;padding:0 20px}"
+      "input,button{font:inherit;padding:8px 12px;margin:8px 0}"
+      ".card{background:#141821;border:1px solid #252d3a;border-radius:10px;"
+      "padding:20px}code{color:#4ade80}</style></head><body>"
+      "<div class='card'><h2>OTA 固件升级</h2>"
+      "<p>当前固件: <code>" FW_TAG "</code></p>"
+      "<p>选择编译好的 <code>firmware.bin</code>（不是 merged.bin）上传。"
+      "烧录成功后设备会自动重启，约 10 秒后重新出现。</p>"
+      "<form method='POST' action='/update' enctype='multipart/form-data'>"
+      "<input type='file' name='firmware' accept='.bin' required><br>"
+      "<button type='submit'>开始升级</button></form></div></body></html>";
+    g_http.send_P(200, "text/html; charset=utf-8", PAGE);
+  });
+  g_http.on("/update", HTTP_POST,
+    []() {
+      // Called after the multipart body is fully received.
+      bool ok = !Update.hasError();
+      g_http.send(ok ? 200 : 500, "text/plain",
+                  ok ? "OTA OK, rebooting now\n" : "OTA FAILED\n");
+      delay(200);
+      if (ok) esp_restart();
+    },
+    []() {
+      HTTPUpload &up = g_http.upload();
+      if (up.status == UPLOAD_FILE_START) {
+        emitf("[OTA] start: %s", up.filename.c_str());
+        // UPDATE_SIZE_UNKNOWN streams without knowing the size up front.
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
+      } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+          Update.printError(Serial);
+        }
+      } else if (up.status == UPLOAD_FILE_END) {
+        if (Update.end(true)) {
+          emitf("[OTA] done: %u bytes", (unsigned)up.totalSize);
+        } else {
+          Update.printError(Serial);
+        }
+      } else if (up.status == UPLOAD_FILE_ABORTED) {
+        Update.abort();
+        emit("[OTA] aborted");
+      }
+    });
+
   g_http.onNotFound([]() {
     g_http.send(404, "application/json", "{\"error\":\"unknown path\"}");
   });
@@ -1239,6 +1299,7 @@ static void httpRoutes() {
   emit("       POST /batch  d=<dx,dy;...>[&ms=<n>]  (whole stroke, one RTT)\r\n");
   emit("       GET /click?btn=left|right|middle[&press=1|0]\r\n");
   emit("       GET /report  GET /autotype\r\n");
+  emit("       GET/POST /update  (OTA firmware upload -> web flasher)\r\n");
   emit("       GET /ble  GET /adv?on=0|1  GET /close  GET /ident?new=0|1\r\n");
 }
 
@@ -1559,10 +1620,15 @@ void loop() {
     if (g_hid_state[0] != 'D') g_hid_state = "WAITING";
   }
 
+#if HID_DEMO_AUTO_ENABLE
   if (conn && g_hid_state[0] != 'D') {
     g_hid_state = "SENT";
     if (millis() >= g_next_at) hidDemoStep();
   }
+#else
+  // v2.3: demo disabled — never move the cursor on its own.
+  if (conn && g_hid_state[0] != 'D') g_hid_state = "DONE";
+#endif
 
   // Continuous typing, only while the host asked for it AND a host is attached.
   if (g_autotype) {

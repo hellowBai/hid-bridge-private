@@ -164,4 +164,15 @@ void MouseDevice::sendMouseReportImpl()
 
     input->setValue(mouse_report, sizeof(mouse_report));
     input->notify();
+
+    // [FIX v2.3] Relative motion is a one-shot delta. Clear it AFTER the
+    // report is sent so no later report (button, key, reconnect, heartbeat)
+    // replays the same dx/dy/wheel and drags the cursor to the screen edge.
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _mouseX = 0;
+        _mouseY = 0;
+        _mouseWheel = 0;
+        _mouseHWheel = 0;
+    }
 }
