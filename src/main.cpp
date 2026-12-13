@@ -1105,6 +1105,15 @@ static void httpRoutes() {
       g_http.send(409, "text/plain", "no host connected\n");
       return;
     }
+    // [FIX] Clear leftover relative motion before any click.
+    // MouseDevice keeps dx/dy/wheel/_hwheel as persistent state and
+    // sendMouseReport() packs them into EVERY report -- including button
+    // reports. Without this, a click replays the last /move (or the power-on
+    // demo's final stroke), so the cursor drifts or the wheel scrolls even
+    // though the host only sent a click. autoReport=false, so this call only
+    // resets state and emits no report of its own.
+    g_ms->mouseMove(0, 0, 0, 0);
+
     uint8_t btn = mouseButtonFrom(g_http.arg("btn"));
     String  pr  = g_http.arg("press");
     if (pr == "1") {
