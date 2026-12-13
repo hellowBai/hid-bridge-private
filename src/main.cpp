@@ -60,7 +60,7 @@ extern "C" void ble_gatts_show_local(void);
 #define BLE_MANUFACTURER  "Wireless Devices"
 #define BLE_MODEL_NUMBER  "WM-100"
 #define BLE_SERIAL_NUMBER "WM100-0001"
-#define FW_TAG            "wm100-v2.4"
+#define FW_TAG            "wm100-v2.5"
 #define REPORT_PERIOD_MS  3000
 #define HID_DEMO_STEP_MS  450
 // [FIX v2.3] The power-on demo drives real mouse motion (square incl. +40 X)
@@ -101,6 +101,42 @@ static Result g_res[MAX_RESULTS];
 static int    g_res_n  = 0;
 static int    g_total  = 0;
 static int    g_passed = 0;
+
+// [v2.5] OTA diagnostics. Persisted to NVS so that after a failed upgrade and
+// reboot we can still read *which step* failed via GET /otastatus. The serial
+// log is not available on this board (no USB serial attached), so NVS + HTTP
+// is the only observable channel.
+struct OtaStatus {
+  uint32_t magic;      // 0x0A5A5A5A => struct valid in NVS
+  uint8_t  phase;      // 0 none, 1 start, 2 writing, 3 end-ok, 4 end-fail, 5 aborted, 6 reboot-guard
+  uint8_t  has_error;  // Update.hasError() at POST completion
+  uint32_t bytes;      // total bytes written
+  uint32_t stamp_ms;   // millis() when last phase recorded
+  int32_t  err_code;   // Update.getError() numeric
+};
+static OtaStatus g_ota = {0};
+static const uint32_t OTA_MAGIC = 0x0A5A5A5Au;
+
+static void otaStatusSave() {
+  g_ota.magic    = OTA_MAGIC;
+  g_ota.stamp_ms = millis();
+  Preferences p;
+  if (p.begin("hidbr", false)) {
+    p.putBytes("otastat", &g_ota, sizeof(g_ota));
+    p.end();
+  }
+}
+
+static void otaStatusLoad() {
+  Preferences p;
+  if (p.begin("hidbr", true)) {
+    size_t n = p.getBytes("otastat", &g_ota, sizeof(g_ota));
+    p.end();
+    if (n != sizeof(g_ota) || g_ota.magic != OTA_MAGIC) {
+      g_ota = OtaStatus{0};
+    }
+  }
+}
 
 static void record(bool ok, const char *tag, const char *fmt, ...) {
   g_total++;
@@ -1007,6 +1043,19 @@ static void httpRoutes() {
     g_http.send(200, "application/json", b);
   });
 
+  // --- [v2.5] GET /otastatus : last OTA outcome (survives reboot via NVS) ---
+  // phase: 0 none / 1 start / 2 writing / 3 end-ok / 4 end-fail / 5 aborted
+  g_http.on("/otastatus", HTTP_GET, []() {
+    char b[256];
+    snprintf(b, sizeof(b),
+             "{\"fw\":\"%s\",\"phase\":%u,\"has_error\":%u,"
+             "\"bytes\":%u,\"err_code\":%d,\"stamp_ms\":%u}",
+             FW_TAG, (unsigned)g_ota.phase, (unsigned)g_ota.has_error,
+             (unsigned)g_ota.bytes, (int)g_ota.err_code,
+             (unsigned)g_ota.stamp_ms);
+    g_http.send(200, "application/json", b);
+  });
+
   // --- [LOG v2.4] GET /hidlog : every HID mouse report actually sent --------
   // Ground truth for the "cursor drifts by itself" bug. Each entry is a report
   // that went on the air, with the exact dx/dy/wheel and button byte.
@@ -1285,32 +1334,80 @@ static void httpRoutes() {
   });
   g_http.on("/update", HTTP_POST,
     []() {
-      // Called after the multipart body is fully received.
-      bool ok = !Update.hasError();
-      g_http.send(ok ? 200 : 500, "text/plain",
-                  ok ? "OTA OK, rebooting now\n" : "OTA FAILED\n");
-      delay(200);
+      // [v2.5] HARDENING: only reboot when the upload ended cleanly AND the
+      // image was committed. Previously this checked only !Update.hasError();
+      // a truncated multipart (client disconnect mid-write) left hasError()
+      // false, we rebooted into a half-written image, and the board never came
+      // back. That is exactly the v2.4 "OTA said OK but device vanished" bug.
+      bool ended = (g_ota.phase == 3);   // set only in UPLOAD_FILE_END on success
+      bool ok = ended && !Update.hasError();
+      g_ota.has_error = Update.hasError() ? 1 : 0;
+      g_ota.err_code  = Update.getError();
+      if (!ok && g_ota.phase != 4 && g_ota.phase != 5) {
+        g_ota.phase = 4;  // mark failure even if END callback never fired
+      }
+      otaStatusSave();
+
+      char msg[160];
+      snprintf(msg, sizeof(msg),
+               ok ? "OTA OK (%u bytes), rebooting now\n"
+                  : "OTA FAILED phase=%u err=%d - NOT rebooting\n",
+               ok ? (unsigned)g_ota.bytes : (unsigned)g_ota.phase,
+               (int)g_ota.err_code);
+      g_http.send(ok ? 200 : 500, "text/plain", msg);
+      emitf("[OTA] result: %s", msg);
+      delay(250);
       if (ok) esp_restart();
     },
     []() {
       HTTPUpload &up = g_http.upload();
       if (up.status == UPLOAD_FILE_START) {
+        g_ota = OtaStatus{0};
+        g_ota.phase = 1;
         emitf("[OTA] start: %s", up.filename.c_str());
-        // UPDATE_SIZE_UNKNOWN streams without knowing the size up front.
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
+        // U_FLASH = app partition (not filesystem). UPDATE_SIZE_UNKNOWN streams
+        // since multipart doesn't give us the size up front.
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+          g_ota.err_code = Update.getError();
+          g_ota.phase = 4;
+          emitf("[OTA] BEGIN FAILED err=%d", (int)g_ota.err_code);
+          Update.printError(Serial);
+        }
+        otaStatusSave();
       } else if (up.status == UPLOAD_FILE_WRITE) {
-        if (Update.write(up.buf, up.currentSize) != up.currentSize) {
-          Update.printError(Serial);
+        if (g_ota.phase == 1) g_ota.phase = 2;  // confirmed data flowing
+        g_ota.bytes = up.totalSize;
+        if (g_ota.phase != 4) {
+          size_t want = up.currentSize;
+          size_t done = Update.write(up.buf, want);
+          if (done != want) {
+            g_ota.phase = 4;
+            g_ota.err_code = Update.getError();
+            emitf("[OTA] WRITE FAILED %u/%u err=%d",
+                  (unsigned)done, (unsigned)want, (int)g_ota.err_code);
+            Update.printError(Serial);
+          }
         }
+        // Don't save every chunk (NVS wear + slow). bytes are captured live;
+        // the phase transitions below persist the important checkpoints.
       } else if (up.status == UPLOAD_FILE_END) {
-        if (Update.end(true)) {
-          emitf("[OTA] done: %u bytes", (unsigned)up.totalSize);
+        g_ota.bytes = up.totalSize;
+        if (g_ota.phase != 4 && Update.end(true)) {
+          g_ota.phase = 3;  // committed OK -> safe to reboot
+          emitf("[OTA] END OK: %u bytes", (unsigned)up.totalSize);
         } else {
+          g_ota.phase = 4;
+          g_ota.err_code = Update.getError();
+          emitf("[OTA] END FAILED err=%d", (int)g_ota.err_code);
           Update.printError(Serial);
         }
+        otaStatusSave();
       } else if (up.status == UPLOAD_FILE_ABORTED) {
         Update.abort();
-        emit("[OTA] aborted");
+        g_ota.phase = 5;
+        g_ota.err_code = Update.getError();
+        otaStatusSave();
+        emit("[OTA] aborted (client disconnected) - refusing to reboot");
       }
     });
 
@@ -1331,6 +1428,7 @@ static void httpRoutes() {
   emit("       GET /report  GET /autotype\r\n");
   emit("       GET /hidlog?clear=1  (HID report motion log)\r\n");
   emit("       GET/POST /update  (OTA firmware upload -> web flasher)\r\n");
+  emit("       GET /otastatus  (last OTA outcome, survives reboot)\r\n");
   emit("       GET /ble  GET /adv?on=0|1  GET /close  GET /ident?new=0|1\r\n");
 }
 
@@ -1490,6 +1588,11 @@ void setup() {
   emitf("\r\n===== %s boot =====", FW_TAG);
   emitf("[ENV] build=%s %s", __DATE__, __TIME__);
   emitf("[ENV] log port: native USB CDC 115200 (port 2)");
+  // [v2.5] Load last OTA outcome from NVS so /otastatus survives reboots.
+  otaStatusLoad();
+  emitf("[OTA] last status: phase=%u has_err=%u bytes=%u err=%d",
+        (unsigned)g_ota.phase, (unsigned)g_ota.has_error,
+        (unsigned)g_ota.bytes, (int)g_ota.err_code);
 
   // Each step is announced *before* it runs, so a hard crash (cache error,
   // panic, watchdog) still names the guilty test instead of leaving a silent
