@@ -1,5 +1,45 @@
 #include "MouseDevice.h"
 #include "BleCompositeHID.h"
+#include <Arduino.h>   // [LOG v2.4] millis() for HID report log timestamps
+
+// [LOG v2.4] HID report ring buffer (thread-safe, fixed size, no heap).
+static const int HID_MOVE_LOG_CAP = 128;
+static HidMoveLogEntry s_move_log[HID_MOVE_LOG_CAP];
+static int             s_move_head = 0;   // next write slot
+static int             s_move_count = 0;  // valid entries (<= cap)
+static uint32_t        s_move_total = 0;  // total reports ever logged
+static uint32_t        s_move_nonzero = 0;// reports with non-zero motion
+static std::mutex      s_move_log_mutex;
+
+void hidMoveLogPush(uint32_t ms, int8_t dx, int8_t dy, int8_t wheel, int8_t hwheel, uint8_t buttons) {
+    std::lock_guard<std::mutex> lock(s_move_log_mutex);
+    HidMoveLogEntry &e = s_move_log[s_move_head];
+    e.ms = ms; e.dx = dx; e.dy = dy; e.wheel = wheel; e.hwheel = hwheel; e.buttons = buttons;
+    s_move_head = (s_move_head + 1) % HID_MOVE_LOG_CAP;
+    if (s_move_count < HID_MOVE_LOG_CAP) s_move_count++;
+    s_move_total++;
+    if (dx || dy || wheel || hwheel) s_move_nonzero++;
+}
+
+int hidMoveLogRead(HidMoveLogEntry* out, int max) {
+    std::lock_guard<std::mutex> lock(s_move_log_mutex);
+    int n = s_move_count < max ? s_move_count : max;
+    int start = (s_move_head - s_move_count + HID_MOVE_LOG_CAP) % HID_MOVE_LOG_CAP;
+    for (int i = 0; i < n; i++) out[i] = s_move_log[(start + i) % HID_MOVE_LOG_CAP];
+    return n;
+}
+
+void hidMoveLogStats(uint32_t* total, uint32_t* nonzero) {
+    std::lock_guard<std::mutex> lock(s_move_log_mutex);
+    if (total) *total = s_move_total;
+    if (nonzero) *nonzero = s_move_nonzero;
+}
+
+void hidMoveLogClear() {
+    std::lock_guard<std::mutex> lock(s_move_log_mutex);
+    s_move_head = 0; s_move_count = 0; s_move_total = 0; s_move_nonzero = 0;
+    memset(s_move_log, 0, sizeof(s_move_log));
+}
 
 MouseDevice::MouseDevice():
     _config(MouseConfiguration()), // Use default config
@@ -164,6 +204,13 @@ void MouseDevice::sendMouseReportImpl()
 
     input->setValue(mouse_report, sizeof(mouse_report));
     input->notify();
+
+    // [LOG v2.4] Record the exact report that went on the air. Capture values
+    // BEFORE clearing below so the log reflects what the host actually received.
+    hidMoveLogPush((uint32_t)millis(),
+                   (int8_t)_mouseX, (int8_t)_mouseY,
+                   (int8_t)_mouseWheel, (int8_t)_mouseHWheel,
+                   _mouseButtons[0]);
 
     // [FIX v2.3] Relative motion is a one-shot delta. Clear it AFTER the
     // report is sent so no later report (button, key, reconnect, heartbeat)

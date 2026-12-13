@@ -60,7 +60,7 @@ extern "C" void ble_gatts_show_local(void);
 #define BLE_MANUFACTURER  "Wireless Devices"
 #define BLE_MODEL_NUMBER  "WM-100"
 #define BLE_SERIAL_NUMBER "WM100-0001"
-#define FW_TAG            "wm100-v2.3"
+#define FW_TAG            "wm100-v2.4"
 #define REPORT_PERIOD_MS  3000
 #define HID_DEMO_STEP_MS  450
 // [FIX v2.3] The power-on demo drives real mouse motion (square incl. +40 X)
@@ -1007,6 +1007,36 @@ static void httpRoutes() {
     g_http.send(200, "application/json", b);
   });
 
+  // --- [LOG v2.4] GET /hidlog : every HID mouse report actually sent --------
+  // Ground truth for the "cursor drifts by itself" bug. Each entry is a report
+  // that went on the air, with the exact dx/dy/wheel and button byte.
+  //   ?clear=1  -> reset the ring buffer
+  g_http.on("/hidlog", HTTP_GET, []() {
+    if (g_http.hasArg("clear") && g_http.arg("clear") == "1") {
+      hidMoveLogClear();
+      g_http.send(200, "application/json", "{\"cleared\":true}");
+      return;
+    }
+    HidMoveLogEntry buf[128];
+    int n = hidMoveLogRead(buf, 128);
+    uint32_t total = 0, nonzero = 0;
+    hidMoveLogStats(&total, &nonzero);
+    String out = "{\"total\":" + String(total) +
+                 ",\"nonzero\":" + String(nonzero) +
+                 ",\"n\":" + String(n) + ",\"log\":[";
+    for (int i = 0; i < n; i++) {
+      if (i) out += ',';
+      out += "{\"ms\":" + String(buf[i].ms) +
+             ",\"dx\":" + String((int)buf[i].dx) +
+             ",\"dy\":" + String((int)buf[i].dy) +
+             ",\"w\":" + String((int)buf[i].wheel) +
+             ",\"hw\":" + String((int)buf[i].hwheel) +
+             ",\"b\":" + String((int)buf[i].buttons) + "}";
+    }
+    out += "]}";
+    g_http.send(200, "application/json", out);
+  });
+
   // --- /type?t=<text>  : type a string (defaults to the old "aaaa\r" probe) --
   //
   // &ms=<n> sets the per-character hold/gap in ms (default 8). A host behind an
@@ -1299,6 +1329,7 @@ static void httpRoutes() {
   emit("       POST /batch  d=<dx,dy;...>[&ms=<n>]  (whole stroke, one RTT)\r\n");
   emit("       GET /click?btn=left|right|middle[&press=1|0]\r\n");
   emit("       GET /report  GET /autotype\r\n");
+  emit("       GET /hidlog?clear=1  (HID report motion log)\r\n");
   emit("       GET/POST /update  (OTA firmware upload -> web flasher)\r\n");
   emit("       GET /ble  GET /adv?on=0|1  GET /close  GET /ident?new=0|1\r\n");
 }
