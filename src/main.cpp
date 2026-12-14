@@ -136,6 +136,7 @@ struct OtaStatus {
   uint8_t  cand_sub;   // esp_partition_subtype_t of the slot OTA wrote to
   uint8_t  prev_sub;   // esp_partition_subtype_t of the slot to roll back to
   uint8_t  attempts;   // pending boots without a check-in (1 = first, free)
+  uint8_t  diag;       // OTA upload FSM trace: 0 none, 10 END entered, 11 end() ok, 12 end() fail
   uint32_t checked_in; // millis() the new image checked in as healthy
 };
 static OtaStatus g_ota = {0};
@@ -1214,17 +1215,17 @@ static void httpRoutes() {
   // phase: 0 none / 1 start / 2 writing / 3 end-ok / 4 end-fail / 5 aborted
   // [v2.7] adds soft-rollback fields: pending / cand_sub / prev_sub / attempts.
   g_http.on("/otastatus", HTTP_GET, []() {
-    char b[384];
+    char b[448];
     snprintf(b, sizeof(b),
              "{\"fw\":\"%s\",\"phase\":%u,\"has_error\":%u,"
              "\"bytes\":%u,\"err_code\":%d,\"stamp_ms\":%u,"
              "\"pending\":%u,\"cand_sub\":%u,\"prev_sub\":%u,"
-             "\"attempts\":%u,\"auth\":%s}",
+             "\"attempts\":%u,\"diag\":%u,\"auth\":%s}",
              FW_TAG, (unsigned)g_ota.phase, (unsigned)g_ota.has_error,
              (unsigned)g_ota.bytes, (int)g_ota.err_code,
              (unsigned)g_ota.stamp_ms, (unsigned)g_ota.pending,
              (unsigned)g_ota.cand_sub, (unsigned)g_ota.prev_sub,
-             (unsigned)g_ota.attempts,
+             (unsigned)g_ota.attempts, (unsigned)g_ota.diag,
              strlen(BOARD_OTA_PASS) ? "on" : "off");
     g_http.send(200, "application/json", b);
   });
@@ -1550,19 +1551,15 @@ static void httpRoutes() {
         if (g_ota.phase == 1) g_ota.phase = 2;  // confirmed data flowing
         g_ota.bytes = up.totalSize;
         if (g_ota.phase != 4) {
-          // [v2.7] validate before writing a single byte to flash:
-          //   1) total size must fit an app slot (reject merged.bin / garbage)
-          //   2) first byte of an ESP32 app image is the magic 0xE9
+          // [v2.7] reject oversized uploads (merged.bin / garbage) before they
+          // fill the slot. Image validity (0xE9 magic, MD5, chip type) is already
+          // checked by Update.write()/Update.end() — that path reports real
+          // error codes (e.g. 3 = magic), so we do not duplicate it here.
           if (up.totalSize > APP_SLOT_SIZE) {
             g_ota.phase = 4;
             g_ota.err_code = -1;
             emitf("[OTA] REJECT size %u > %u (wrong file? use firmware.bin)",
                   (unsigned)up.totalSize, APP_SLOT_SIZE);
-          } else if (g_ota.bytes == up.currentSize && up.currentSize > 0
-                     && up.buf[0] != 0xE9) {
-            g_ota.phase = 4;
-            g_ota.err_code = -2;
-            emitf("[OTA] REJECT bad image magic 0x%02x (expected 0xE9)", up.buf[0]);
           } else {
             size_t want = up.currentSize;
             size_t done = Update.write(up.buf, want);
@@ -1579,12 +1576,15 @@ static void httpRoutes() {
         // the phase transitions below persist the important checkpoints.
       } else if (up.status == UPLOAD_FILE_END) {
         g_ota.bytes = up.totalSize;
+        g_ota.diag  = 10;  // reached END callback
         if (g_ota.phase != 4 && Update.end(true)) {
           g_ota.phase = 3;  // committed OK -> safe to reboot
+          g_ota.diag  = 11;
           emitf("[OTA] END OK: %u bytes", (unsigned)up.totalSize);
         } else {
           g_ota.phase = 4;
           g_ota.err_code = Update.getError();
+          g_ota.diag  = 12;
           emitf("[OTA] END FAILED err=%d", (int)g_ota.err_code);
           Update.printError(Serial);
         }
