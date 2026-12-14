@@ -6,23 +6,6 @@
 #include <MouseConfiguration.h>
 #include <BaseCompositeDevice.h>
 #include <mutex>
-#include <stdint.h>
-
-// [LOG v2.4] Ring buffer of every HID mouse report actually sent on the air.
-// This is the ground truth for the "cursor drifts by itself" investigation:
-// if the board never emits a non-zero dx/dy, the drift is not from this firmware.
-struct HidMoveLogEntry {
-    uint32_t ms;       // millis() at send time
-    int8_t   dx;
-    int8_t   dy;
-    int8_t   wheel;
-    int8_t   hwheel;
-    uint8_t  buttons;  // first button byte
-};
-void hidMoveLogPush(uint32_t ms, int8_t dx, int8_t dy, int8_t wheel, int8_t hwheel, uint8_t buttons);
-int  hidMoveLogRead(HidMoveLogEntry* out, int max);   // oldest -> newest, returns count
-void hidMoveLogStats(uint32_t* total, uint32_t* nonzero);
-void hidMoveLogClear();
 
 class MouseDevice : public BaseCompositeDevice {
 private:
