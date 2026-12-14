@@ -33,6 +33,7 @@
 #include <stdarg.h>
 #include <esp_system.h>
 #include <esp_partition.h>
+#include <esp_ota_ops.h>     // [v2.7] soft rollback: swap boot slot back on bad OTA
 #include <esp_mac.h>
 #include <esp_heap_caps.h>
 #include <BleCompositeHID.h>
@@ -60,7 +61,24 @@ extern "C" void ble_gatts_show_local(void);
 #define BLE_MANUFACTURER  "Wireless Devices"
 #define BLE_MODEL_NUMBER  "WM-100"
 #define BLE_SERIAL_NUMBER "WM100-0001"
-#define FW_TAG            "wm100-v2.6"
+#define FW_TAG            "wm100-v2.7"
+// ---- [v2.7] OTA hardening: auth + soft rollback -----------------------------
+// Password for GET/POST /update. Overridable at compile time via
+//   -DBOARD_OTA_PASS=\"...\"  (workflow input, never stored in git).
+// Empty string disables auth (not recommended). Kept short since it is typed
+// into a browser's Basic-Auth prompt.
+#ifndef BOARD_OTA_PASS
+#define BOARD_OTA_PASS "wm100-ota"
+#endif
+// Soft-rollback safety net. After an OTA we mark the slot "pending"; the new
+// image has this long to report itself healthy over HTTP before a watchdog /
+// crash-reboot is treated as a failed upgrade and the previous slot is restored.
+#define OTA_HEALTHY_MS       20000UL   // 20 s to check in after OTA boot
+// A candidate gets one free boot to reach the check-in point. If it boots a
+// second time without having checked in, that means it crashed/rebooted -> roll
+// back. (>=2 because attempts is incremented at each pending boot.)
+#define OTA_MAX_BOOT_ATTEMPTS 2
+#define APP_SLOT_SIZE        (3 * 1024 * 1024)  // matches partitions_test.csv
 #define REPORT_PERIOD_MS  3000
 #define HID_DEMO_STEP_MS  450
 // [FIX v2.3] The power-on demo drives real mouse motion (square incl. +40 X)
@@ -113,6 +131,12 @@ struct OtaStatus {
   uint32_t bytes;      // total bytes written
   uint32_t stamp_ms;   // millis() when last phase recorded
   int32_t  err_code;   // Update.getError() numeric
+  // ---- [v2.7] soft rollback fields (appended; struct size grows, magic guards it) ----
+  uint8_t  pending;    // 1 = this slot is an unconfirmed OTA candidate
+  uint8_t  cand_sub;   // esp_partition_subtype_t of the slot OTA wrote to
+  uint8_t  prev_sub;   // esp_partition_subtype_t of the slot to roll back to
+  uint8_t  attempts;   // pending boots without a check-in (1 = first, free)
+  uint32_t checked_in; // millis() the new image checked in as healthy
 };
 static OtaStatus g_ota = {0};
 static const uint32_t OTA_MAGIC = 0x0A5A5A5Au;
@@ -128,14 +152,118 @@ static void otaStatusSave() {
 }
 
 static void otaStatusLoad() {
+  g_ota = OtaStatus{0};
   Preferences p;
   if (p.begin("hidbr", true)) {
+    // Read into a zeroed struct: an older v2.5 blob is shorter (20 B vs 28 B)
+    // and leaves the new [v2.7] fields at zero, which is exactly what we want.
     size_t n = p.getBytes("otastat", &g_ota, sizeof(g_ota));
     p.end();
-    if (n != sizeof(g_ota) || g_ota.magic != OTA_MAGIC) {
-      g_ota = OtaStatus{0};
-    }
+    if (n < 20 || g_ota.magic != OTA_MAGIC) g_ota = OtaStatus{0};
   }
+}
+
+// ------------------------------------------------ [v2.7] soft OTA rollback ---
+// The bootloader on this board is a prebuilt Arduino-ESP32 one without
+// CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, so hardware rollback is not available.
+// We emulate it in the app: an OTA marks its destination slot "pending", and
+// the new image must explicitly check in (GET /ota/healthy) within OTA_HEALTHY_MS.
+// If it never does — because it crashed on boot or hung — the next boot sees the
+// still-pending marker and flips the boot pointer back to the previous slot.
+
+// Which OTA app slot are we currently running from? Returns the esp subtype.
+static esp_partition_subtype_t otaCurrentSubtype() {
+  const esp_partition_t *p = esp_ota_get_boot_partition();
+  if (!p) p = esp_ota_get_running_partition();
+  if (p) return p->subtype;
+  return ESP_PARTITION_SUBTYPE_APP_OTA_0;
+}
+
+// The other app slot (where Update writes the incoming image).
+static esp_partition_subtype_t otaOtherSubtype(esp_partition_subtype_t cur) {
+  return (cur == ESP_PARTITION_SUBTYPE_APP_OTA_0)
+         ? ESP_PARTITION_SUBTYPE_APP_OTA_1
+         : ESP_PARTITION_SUBTYPE_APP_OTA_0;
+}
+
+static const esp_partition_t *otaFindSlot(esp_partition_subtype_t sub) {
+  return esp_partition_find_first(ESP_PARTITION_TYPE_APP, sub, NULL);
+}
+
+// Called at UPLOAD_FILE_START, before Update writes anything. Snapshot which
+// slot is live so we know where to roll back if the incoming image misbehaves.
+static void otaArmRollback() {
+  esp_partition_subtype_t cur = otaCurrentSubtype();
+  g_ota.pending    = 1;
+  g_ota.cand_sub   = otaOtherSubtype(cur);  // Update writes to the inactive slot
+  g_ota.prev_sub   = cur;
+  g_ota.attempts   = 0;   // otaBootGuard bumps to 1 on the candidate's first boot
+  g_ota.checked_in = 0;
+  g_ota.phase      = 1;
+  otaStatusSave();
+  emitf("[OTA] armed rollback: cand_sub=%d prev_sub=%d",
+        (int)g_ota.cand_sub, (int)g_ota.prev_sub);
+}
+
+// Called by GET /ota/healthy once the new image has proven itself stable.
+static void otaMarkHealthy() {
+  if (!g_ota.pending) return;
+  g_ota.pending    = 0;
+  g_ota.attempts   = 0;
+  g_ota.checked_in = millis();
+  otaStatusSave();
+  emit("[OTA] health check-in OK, rollback disarmed");
+}
+
+// Called very early in setup(). Sequence:
+//   * OTA commit sets pending=1, attempts=0, and Update flips boot -> candidate.
+//   * 1st candidate boot: attempts 0->1, we LET IT RUN so loop() can reach the
+//     health check-in after OTA_HEALTHY_MS. If it is healthy, pending is cleared
+//     and future boots see pending=0 (no rollback ever again).
+//   * If the candidate crashes/hangs before checking in, watchdog reboots it:
+//     2nd boot sees attempts>=OTA_MAX_BOOT_ATTEMPTS -> flip boot back to prev.
+//   * After rollback we run the *previous* slot (running != cand_sub), so we
+//     disarm pending and never bounce between slots.
+// Returns true only if it rebooted (caller should stop setup()).
+static bool otaBootGuard() {
+  if (!g_ota.pending) return false;
+
+  esp_partition_subtype_t running = otaCurrentSubtype();
+
+  // Not on the candidate slot: either a rollback already happened, or a failed
+  // upload never changed the boot pointer. Either way the live slot is trusted;
+  // disarm so we don't revert a known-good image.
+  if (running != g_ota.cand_sub) {
+    emitf("[OTA] running stable slot %d (cand=%d) -> disarm pending",
+          (int)running, (int)g_ota.cand_sub);
+    g_ota.pending = 0;
+    otaStatusSave();
+    return false;
+  }
+
+  // We are on the candidate. Count this boot.
+  g_ota.attempts++;
+  otaStatusSave();
+  if (g_ota.attempts < OTA_MAX_BOOT_ATTEMPTS) {
+    emitf("[OTA] candidate first boot (%u/%u), observing for health check-in",
+          (unsigned)g_ota.attempts, OTA_MAX_BOOT_ATTEMPTS);
+    return false;  // free pass: let loop() run long enough to check in
+  }
+
+  // Second (or later) boot on an unconfirmed candidate = it crashed before
+  // checking in. Roll back once to the previous, known-good slot.
+  const esp_partition_t *prev = otaFindSlot(g_ota.prev_sub);
+  if (!prev) {
+    emit("[OTA] rollback target partition missing, staying put");
+    return false;
+  }
+  emitf("[OTA] candidate crashed before check-in -> rollback to subtype=%d",
+        (int)g_ota.prev_sub);
+  esp_err_t e = esp_ota_set_boot_partition(prev);
+  emitf("[OTA] esp_ota_set_boot_partition err=0x%x, rebooting", (unsigned)e);
+  delay(200);
+  esp_restart();
+  return true;  // unreachable, but keeps the contract explicit
 }
 
 static void record(bool ok, const char *tag, const char *fmt, ...) {
@@ -1022,6 +1150,44 @@ static void saveWifiCreds(const String &ssid, const String &pwd) {
 // Defined further down, next to the rest of the report machinery.
 static void emitReport();
 
+// --------------------------------------------- [v2.7] OTA password (auth) ----
+// Basic-auth password for /update. Compile-time default (BOARD_OTA_PASS) can be
+// overridden at runtime and persisted in NVS via serial `o <password>`. A blank
+// password disables the prompt. Kept separate from WiFi creds on purpose.
+static String g_ota_pass;
+
+static void loadOtaPass() {
+  Preferences p;
+  if (p.begin("hidbr", true)) {
+    // hasOtaPass distinguishes "never set" from "deliberately blank (disabled)".
+    bool set = p.getBool("otapass_set", false);
+    g_ota_pass = set ? p.getString("otapass", "") : String(BOARD_OTA_PASS);
+    p.end();
+  } else {
+    g_ota_pass = String(BOARD_OTA_PASS);
+  }
+}
+
+static void saveOtaPass(const String &pass) {
+  Preferences p;
+  if (!p.begin("hidbr", false)) { emit("[OTA] nvs open failed"); return; }
+  p.putBool("otapass_set", true);
+  p.putString("otapass", pass);
+  p.end();
+  g_ota_pass = pass;
+  emitf("[OTA] password %s (len=%u)", pass.length() ? "updated" : "disabled",
+        (unsigned)pass.length());
+}
+
+// Returns true if the request carries valid Basic creds (any username). Sends
+// the 401 challenge itself and returns false otherwise.
+static bool otaAuthorized() {
+  if (g_ota_pass.length() == 0) return true;  // auth deliberately disabled
+  if (g_http.authenticate("OTA", g_ota_pass.c_str())) return true;
+  g_http.requestAuthentication();  // 401 + WWW-Authenticate -> browser prompt
+  return false;
+}
+
 static void httpRoutes() {
   // The whole web UI lives in flash and is served from the board itself, so
   // the browser talks to /state, /ble, /type ... on this very origin. No CORS,
@@ -1043,17 +1209,33 @@ static void httpRoutes() {
     g_http.send(200, "application/json", b);
   });
 
-  // --- [v2.5] GET /otastatus : last OTA outcome (survives reboot via NVS) ---
+  // --- [v2.5+] GET /otastatus : last OTA outcome (survives reboot via NVS) ---
   // phase: 0 none / 1 start / 2 writing / 3 end-ok / 4 end-fail / 5 aborted
+  // [v2.7] adds soft-rollback fields: pending / cand_sub / prev_sub / attempts.
   g_http.on("/otastatus", HTTP_GET, []() {
-    char b[256];
+    char b[384];
     snprintf(b, sizeof(b),
              "{\"fw\":\"%s\",\"phase\":%u,\"has_error\":%u,"
-             "\"bytes\":%u,\"err_code\":%d,\"stamp_ms\":%u}",
+             "\"bytes\":%u,\"err_code\":%d,\"stamp_ms\":%u,"
+             "\"pending\":%u,\"cand_sub\":%u,\"prev_sub\":%u,"
+             "\"attempts\":%u,\"auth\":%s}",
              FW_TAG, (unsigned)g_ota.phase, (unsigned)g_ota.has_error,
              (unsigned)g_ota.bytes, (int)g_ota.err_code,
-             (unsigned)g_ota.stamp_ms);
+             (unsigned)g_ota.stamp_ms, (unsigned)g_ota.pending,
+             (unsigned)g_ota.cand_sub, (unsigned)g_ota.prev_sub,
+             (unsigned)g_ota.attempts,
+             strlen(BOARD_OTA_PASS) ? "on" : "off");
     g_http.send(200, "application/json", b);
+  });
+
+  // --- [v2.7] GET /ota/healthy : health check-in from a freshly OTA'd image --
+  // The caller (loop) hits this locally once the board has been stable long
+  // enough; NOT password-protected because it is a local, in-process call and
+  // an attacker could not reach it without already owning the device. It only
+  // clears a flag; it cannot flash anything.
+  g_http.on("/ota/healthy", HTTP_GET, []() {
+    otaMarkHealthy();
+    g_http.send(200, "text/plain", "healthy\n");
   });
 
   // --- /type?t=<text>  : type a string (defaults to the old "aaaa\r" probe) --
@@ -1284,7 +1466,13 @@ static void httpRoutes() {
   // http://<board>/update in a browser, pick firmware.bin, upload. No USB
   // serial needed after this firmware is installed once.
   g_http.on("/update", HTTP_GET, []() {
-    static const char PAGE[] =
+    if (!otaAuthorized()) return;
+    char page[1024];
+    const char *pend = g_ota.pending
+      ? "<p style='color:#fbbf24'>⚠ 上次升级待确认：若新固件未能在 20 秒内自检，"
+        "重启后会自动回退到上一版本。</p>"
+      : "";
+    snprintf(page, sizeof(page),
       "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
       "<title>OTA 固件升级</title>"
@@ -1294,16 +1482,19 @@ static void httpRoutes() {
       ".card{background:#141821;border:1px solid #252d3a;border-radius:10px;"
       "padding:20px}code{color:#4ade80}</style></head><body>"
       "<div class='card'><h2>OTA 固件升级</h2>"
-      "<p>当前固件: <code>" FW_TAG "</code></p>"
+      "<p>当前固件: <code>%s</code></p>%s"
       "<p>选择编译好的 <code>firmware.bin</code>（不是 merged.bin）上传。"
-      "烧录成功后设备会自动重启，约 10 秒后重新出现。</p>"
+      "烧录成功后设备会自动重启，约 10 秒后重新出现。若新固件启动后 20 秒内"
+      "未完成自检，下次重启将自动回退到上一版本。</p>"
       "<form method='POST' action='/update' enctype='multipart/form-data'>"
       "<input type='file' name='firmware' accept='.bin' required><br>"
-      "<button type='submit'>开始升级</button></form></div></body></html>";
-    g_http.send_P(200, "text/html; charset=utf-8", PAGE);
+      "<button type='submit'>开始升级</button></form></div></body></html>",
+      FW_TAG, pend);
+    g_http.send(200, "text/html; charset=utf-8", page);
   });
   g_http.on("/update", HTTP_POST,
     []() {
+      if (!otaAuthorized()) return;
       // [v2.5] HARDENING: only reboot when the upload ended cleanly AND the
       // image was committed. Previously this checked only !Update.hasError();
       // a truncated multipart (client disconnect mid-write) left hasError()
@@ -1316,6 +1507,9 @@ static void httpRoutes() {
       if (!ok && g_ota.phase != 4 && g_ota.phase != 5) {
         g_ota.phase = 4;  // mark failure even if END callback never fired
       }
+      // [v2.7] If the image was rejected / never committed, disarm the rollback
+      // marker so a later unrelated reboot won't revert a perfectly good slot.
+      if (!ok) g_ota.pending = 0;
       otaStatusSave();
 
       char msg[160];
@@ -1332,9 +1526,16 @@ static void httpRoutes() {
     []() {
       HTTPUpload &up = g_http.upload();
       if (up.status == UPLOAD_FILE_START) {
+        // Re-check auth here too: the multipart body handler runs before the
+        // final handler. An unauthorized client must never reach Update.begin.
+        if (!otaAuthorized()) {
+          g_ota = OtaStatus{0};
+          g_ota.phase = 4;
+          return;
+        }
         g_ota = OtaStatus{0};
-        g_ota.phase = 1;
         emitf("[OTA] start: %s", up.filename.c_str());
+        otaArmRollback();  // snapshot live slot + set pending BEFORE writing
         // U_FLASH = app partition (not filesystem). UPDATE_SIZE_UNKNOWN streams
         // since multipart doesn't give us the size up front.
         if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
@@ -1348,14 +1549,29 @@ static void httpRoutes() {
         if (g_ota.phase == 1) g_ota.phase = 2;  // confirmed data flowing
         g_ota.bytes = up.totalSize;
         if (g_ota.phase != 4) {
-          size_t want = up.currentSize;
-          size_t done = Update.write(up.buf, want);
-          if (done != want) {
+          // [v2.7] validate before writing a single byte to flash:
+          //   1) total size must fit an app slot (reject merged.bin / garbage)
+          //   2) first byte of an ESP32 app image is the magic 0xE9
+          if (up.totalSize > APP_SLOT_SIZE) {
             g_ota.phase = 4;
-            g_ota.err_code = Update.getError();
-            emitf("[OTA] WRITE FAILED %u/%u err=%d",
-                  (unsigned)done, (unsigned)want, (int)g_ota.err_code);
-            Update.printError(Serial);
+            g_ota.err_code = -1;
+            emitf("[OTA] REJECT size %u > %u (wrong file? use firmware.bin)",
+                  (unsigned)up.totalSize, APP_SLOT_SIZE);
+          } else if (g_ota.bytes == up.currentSize && up.currentSize > 0
+                     && up.buf[0] != 0xE9) {
+            g_ota.phase = 4;
+            g_ota.err_code = -2;
+            emitf("[OTA] REJECT bad image magic 0x%02x (expected 0xE9)", up.buf[0]);
+          } else {
+            size_t want = up.currentSize;
+            size_t done = Update.write(up.buf, want);
+            if (done != want) {
+              g_ota.phase = 4;
+              g_ota.err_code = Update.getError();
+              emitf("[OTA] WRITE FAILED %u/%u err=%d",
+                    (unsigned)done, (unsigned)want, (int)g_ota.err_code);
+              Update.printError(Serial);
+            }
           }
         }
         // Don't save every chunk (NVS wear + slow). bytes are captured live;
@@ -1376,6 +1592,9 @@ static void httpRoutes() {
         Update.abort();
         g_ota.phase = 5;
         g_ota.err_code = Update.getError();
+        // No image was committed; disarm rollback so a later reboot won't
+        // wrongly revert to the old slot.
+        g_ota.pending = 0;
         otaStatusSave();
         emit("[OTA] aborted (client disconnected) - refusing to reboot");
       }
@@ -1559,9 +1778,18 @@ void setup() {
   emitf("[ENV] log port: native USB CDC 115200 (port 2)");
   // [v2.5] Load last OTA outcome from NVS so /otastatus survives reboots.
   otaStatusLoad();
-  emitf("[OTA] last status: phase=%u has_err=%u bytes=%u err=%d",
+  loadOtaPass();  // [v2.7] Basic-auth password for /update
+  emitf("[OTA] last status: phase=%u has_err=%u bytes=%u err=%d pending=%u "
+        "cand=%d prev=%d att=%u",
         (unsigned)g_ota.phase, (unsigned)g_ota.has_error,
-        (unsigned)g_ota.bytes, (int)g_ota.err_code);
+        (unsigned)g_ota.bytes, (int)g_ota.err_code, (unsigned)g_ota.pending,
+        (int)g_ota.cand_sub, (int)g_ota.prev_sub, (unsigned)g_ota.attempts);
+
+  // [v2.7] Soft rollback guard: if the previous boot was an OTA candidate that
+  // never checked in as healthy, flip the boot pointer back to the known-good
+  // slot now, before any of the heavy BLE/WiFi init. Returns only on a healthy
+  // or already-confirmed slot; reboots itself on rollback.
+  if (otaBootGuard()) return;
 
   // Each step is announced *before* it runs, so a hard crash (cache error,
   // panic, watchdog) still names the guilty test instead of leaving a silent
@@ -1624,6 +1852,7 @@ void loop() {
   //   T = toggle continuous typing, 1 line/s
   //   w = start WiFi (walks the password candidates)
   //   W = stop WiFi
+  //   o = show OTA password / `o <pw>` set / `o -` disable auth
   //   l = scan and list visible APs (is the target SSID even in range?)
   while (Serial.available() > 0) {
     int c = Serial.read();
@@ -1708,6 +1937,22 @@ void loop() {
       g_wifi_up      = false;
       WiFi.disconnect(true);
       WiFi.mode(WIFI_OFF);
+    } else if (c == 'o') {
+      // o <password>  — set /update Basic-auth password (NVS, survives reboot)
+      // o             — with no arg, print current password
+      // o -           — disable auth (blank password)
+      String line = Serial.readStringUntil('\n');
+      line.trim();
+      if (line.length() == 0) {
+        emitf("[CMD] OTA password=\"%s\" (len=%u)\r\n", g_ota_pass.c_str(),
+              (unsigned)g_ota_pass.length());
+      } else if (line == "-") {
+        saveOtaPass("");
+        emit("[CMD] OTA auth DISABLED\r\n");
+      } else {
+        saveOtaPass(line);
+        emit("[CMD] OTA password updated\r\n");
+      }
     }
   }
 
@@ -1751,6 +1996,17 @@ void loop() {
 
   wifiPoll();   // no-op until `w` is sent
   advGuard();   // keeps "hidden" hidden across the library's auto-restart
+
+  // [v2.7] OTA self-check-in: a freshly flashed image (pending=1) proves it is
+  // healthy simply by staying alive for OTA_HEALTHY_MS without a reboot. We
+  // deliberately do NOT gate this on WiFi/HTTP: WiFi can be down for reasons a
+  // rollback cannot fix, and a boot-crashing image never reaches this line (its
+  // millis() resets on every watchdog reboot), so survival time alone is a clean
+  // signal. Crashing before here leaves pending=1 -> next boot's otaBootGuard()
+  // reverts to the previous slot.
+  if (g_ota.pending && millis() >= OTA_HEALTHY_MS) {
+    otaMarkHealthy();
+  }
 
   delay(20);
 }

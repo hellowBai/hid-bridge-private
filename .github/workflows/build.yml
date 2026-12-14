@@ -19,6 +19,10 @@ on:
         description: 'WiFi password to bake into firmware (blank = use Secret)'
         required: false
         type: string
+      ota_pass:
+        description: 'OTA /update Basic-auth password (blank = default wm100-ota)'
+        required: false
+        type: string
 
 jobs:
   build:
@@ -50,6 +54,7 @@ jobs:
           PLATFORMIO_BUILD_FLAGS: >-
             -DBOARD_WIFI_SSID=\"${{ inputs.wifi_ssid || secrets.WIFI_SSID }}\"
             -DBOARD_WIFI_PWD=\"${{ inputs.wifi_pwd || secrets.WIFI_PWD }}\"
+            -DBOARD_OTA_PASS=\"${{ inputs.ota_pass || 'wm100-ota' }}\"
         run: |
           pio run -e boardtest
           pio run -e minboot
