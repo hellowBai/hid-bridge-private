@@ -75,3 +75,14 @@ ESP32-S3 偏移：`0x0` bootloader、`0x8000` partitions、`0x10000` firmware；
 > 这样 NVS 里已有的 Wi-Fi 配置会保留。全新板子请先用串口 `p <ssid> <password>` 配置，或在 Run workflow 时填 `wifi_ssid` / `wifi_pwd`。烧完用 `GET /state` 的 `fw` 字段确认是 `wm100-v2.2`。
 
 BLE 库补丁：BleKeyboard.cpp 的认证模式从 `ESP_LE_AUTH_REQ_SC_MITM_BOND` 改为 `ESP_LE_AUTH_BOND`，避开 ESP32-S3 重启循环（issue #152）。
+
+## 网页 OTA 升级（v2.7 起）
+
+连上板子 WiFi 后打开 `http://<板子IP>/update`，选编译产物里的 `firmware.bin`（**不是** `merged.bin`）上传。需要 HTTP Basic 认证，用户名任意，默认密码 `wm100-ota`。串口可改：`o <新密码>` 设置、`o -` 关闭鉴权、`o` 查看；密码存 NVS 掉电不丢。云编译时可用 `ota_pass` input 改默认密码。
+
+安全性：
+- **鉴权**：GET/POST/upload 三处校验 Basic 认证，无密码请求返回 401。
+- **合法性校验**：超过 3 MB 直接拒（防误传 merged.bin）；image 的 magic / MD5 / 芯片类型由 Update 库校验，非法文件不重启。
+- **自动回滚**（应用层，无需改 bootloader）：升级成功后新固件须存活 20 秒才"确认"；若启动即崩溃，下次启动自动把 boot 指针切回上一版本（最多 2 次防死循环）。所以刷坏固件不用再接串口救。
+- `/otastatus` 可查看升级结果与回滚状态：`phase`（3=成功）、`has_error`、`pending`、`attempts`、`diag`（OTA 状态机轨迹）、`auth`（鉴权是否开启）。
+- `/ota/healthy` 是新固件内部自检确认端点，无需手动调用。
