@@ -252,7 +252,8 @@ static bool otaBootGuard() {
 
   // Second (or later) boot on an unconfirmed candidate = it crashed before
   // checking in. Roll back once to the previous, known-good slot.
-  const esp_partition_t *prev = otaFindSlot(g_ota.prev_sub);
+  const esp_partition_t *prev =
+      otaFindSlot((esp_partition_subtype_t)g_ota.prev_sub);
   if (!prev) {
     emit("[OTA] rollback target partition missing, staying put");
     return false;
